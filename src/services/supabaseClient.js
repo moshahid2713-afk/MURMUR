@@ -34,6 +34,11 @@ export const supabase = SUPABASE_CONFIG.isConfigured
         autoRefreshToken: true,
         detectSessionInUrl: true,
       },
+      realtime: {
+        params: {
+          eventsPerSecond: 10,
+        },
+      },
     })
   : null;
 
@@ -326,12 +331,20 @@ export const murmurDataService = {
     return { ok: true, feedback: data || [] };
   },
 
-  // Realtime subscription with detailed connection diagnostics.
+  /**
+   * Realtime subscription.
+   *
+   * CLOSED is ignored because it can be caused by intentional cleanup.
+   * Real channel errors and timeouts are reported to the caller.
+   */
   subscribeToSessionFeedback(sessionId, { onInsert, onError } = {}) {
     if (!supabase || !sessionId) {
       console.warn('[MURMUR REALTIME] Missing Supabase client or session ID.');
       return () => {};
     }
+
+    let isActive = true;
+    let isSubscribed = false;
 
     console.log('[MURMUR REALTIME] Starting subscription:', sessionId);
 
@@ -346,6 +359,8 @@ export const murmurDataService = {
           filter: `session_id=eq.${sessionId}`,
         },
         (payload) => {
+          if (!isActive) return;
+
           console.log('[MURMUR REALTIME] New feedback received:', payload);
 
           if (payload?.new && onInsert) {
@@ -354,19 +369,51 @@ export const murmurDataService = {
         }
       )
       .subscribe((status, err) => {
+        if (!isActive) return;
+
         console.log('[MURMUR REALTIME] Status:', status, err || '');
 
-        if (
-          ['CHANNEL_ERROR', 'TIMED_OUT', 'CLOSED'].includes(status) &&
-          onError
-        ) {
-          onError(`Realtime connection status: ${status}`);
+        if (status === 'SUBSCRIBED') {
+          isSubscribed = true;
+          console.log('[MURMUR REALTIME] Successfully connected:', sessionId);
+          return;
+        }
+
+        if (status === 'CLOSED') {
+          // Intentional channel closure is not automatically an error.
+          isSubscribed = false;
+          console.log('[MURMUR REALTIME] Channel closed:', sessionId);
+          return;
+        }
+
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          isSubscribed = false;
+
+          console.error(
+            '[MURMUR REALTIME] Connection problem:',
+            status,
+            err
+          );
+
+          if (onError) {
+            onError(`Realtime connection status: ${status}`);
+          }
         }
       });
 
     return () => {
+      if (!isActive) return;
+
+      // Mark inactive before removing the channel so cleanup
+      // cannot generate a misleading CLOSED notification.
+      isActive = false;
+      isSubscribed = false;
+
       console.log('[MURMUR REALTIME] Removing subscription:', sessionId);
-      supabase.removeChannel(channel);
+
+      void supabase.removeChannel(channel).catch((error) => {
+        console.error('[MURMUR REALTIME] Cleanup error:', error);
+      });
     };
   },
 

@@ -6,6 +6,7 @@ import {
   useMemo,
   useState,
   useCallback,
+  useRef,
 } from 'react';
 
 import {
@@ -109,6 +110,9 @@ export function MurmurProvider({ children }) {
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [sessionsError, setSessionsError] = useState('');
 
+  // Always keep the latest teacher sessions available to Realtime callbacks.
+  const teacherSessionsRef = useRef([]);
+
   const [responses, setResponses] = useState(
     () => saved?.responses || INITIAL_DEMO_RESPONSES
   );
@@ -131,6 +135,11 @@ export function MurmurProvider({ children }) {
   const [authLoading, setAuthLoading] = useState(() => Boolean(supabase));
   const [pendingTeacherRedirect, setPendingTeacherRedirect] = useState(false);
   const [toasts, setToasts] = useState([]);
+
+  // Keep the ref synchronized with the latest session list.
+  useEffect(() => {
+    teacherSessionsRef.current = teacherSessions;
+  }, [teacherSessions]);
 
   const loggedInEducator = useMemo(() => {
     if (!authUser) {
@@ -442,7 +451,8 @@ export function MurmurProvider({ children }) {
     }
   }, [authLoading, authUser?.id]);
 
-  // Subscribe to new feedback for the authenticated teacher's sessions.
+  // Subscribe to new feedback for authenticated teacher sessions.
+  // This effect depends on session IDs, not the entire session objects.
   const teacherSessionIdsKey = teacherSessions
     .map((session) => session.id)
     .sort()
@@ -453,25 +463,53 @@ export function MurmurProvider({ children }) {
 
     const sessionIds = teacherSessionIdsKey.split(',');
 
+    console.log(
+      '[MURMUR REALTIME] Setting up teacher subscriptions:',
+      sessionIds
+    );
+
     const cleanups = sessionIds.map((sessionId) =>
       murmurDataService.subscribeToSessionFeedback(sessionId, {
         onInsert: (row) => {
           setTeacherFeedback((prev) => {
+            // Prevent duplicate feedback entries.
             if (prev.some((item) => item.id === row.id)) return prev;
 
-            const session = teacherSessions.find(
+            // Read the latest session information without recreating channels.
+            const session = teacherSessionsRef.current.find(
               (s) => s.id === row.session_id
             );
 
-            return [mapDbFeedbackToUi(row, session), ...prev];
+            if (!session) {
+              console.warn(
+                '[MURMUR REALTIME] Session not found for incoming feedback:',
+                row.session_id
+              );
+              return prev;
+            }
+
+            const newFeedback = mapDbFeedbackToUi(row, session);
+
+            console.log(
+              '[MURMUR REALTIME] Updating teacher dashboard:',
+              newFeedback
+            );
+
+            return [newFeedback, ...prev];
           });
         },
-        onError: (message) => addToast(message, 'warning'),
+        onError: (message) => {
+          console.error('[MURMUR REALTIME]', message);
+          addToast(message, 'warning');
+        },
       })
     );
 
-    return () => cleanups.forEach((cleanup) => cleanup());
-  }, [teacherSessionIdsKey, teacherSessions, addToast]);
+    return () => {
+      console.log('[MURMUR REALTIME] Cleaning up teacher subscriptions');
+      cleanups.forEach((cleanup) => cleanup());
+    };
+  }, [teacherSessionIdsKey, addToast]);
 
   const sessions = authUser ? teacherSessions : demoSessions;
 
